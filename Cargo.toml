@@ -1,0 +1,30 @@
+[package]
+name = "rustify"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal terminal Spotify music player with OAuth login, Bento Box UI, and Kitty/Ghostty album art"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+dirs = "6.0"
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+librespot-core = { version = "0.8.0", default-features = false, features = ["native-tls"] }
+librespot-metadata = { version = "0.8.0", default-features = false, features = ["native-tls"] }
+librespot-playback = { version = "0.8.0", default-features = false, features = ["native-tls"] }
+librespot-protocol = "0.8.0"
+open = "5.4"
+protobuf = "3.7"
+rand = "0.9"
+ratatui = "0.30"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+toml = "1.1"
+url = "2.5"
