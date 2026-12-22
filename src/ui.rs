@@ -844,8 +844,7 @@ fn key_pill(label: &'static str) -> Span<'static> {
 
 fn quality_color(quality: AudioQuality) -> Color {
     match quality {
-        AudioQuality::Lossless => Color::Rgb(110, 231, 255),
-        AudioQuality::High => SPOTIFY_GREEN,
+        AudioQuality::High => Color::Rgb(110, 231, 255),
         AudioQuality::Medium => Color::Rgb(245, 190, 80),
         AudioQuality::Low => Color::Rgb(165, 175, 190),
     }

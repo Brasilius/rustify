@@ -9,7 +9,7 @@ Minimal terminal Spotify **music** player built in Rust with `ratatui` and `libr
   - **Left Bento Grid**: Library & Playlists (`Liked Songs`, `Recently Played`, `Top Tracks`, `Search Music`, and your playlists), Now Playing card (progress, volume, shuffle/repeat, audio quality pill), and Track list.
   - **Right Cover Window**: Native **Kitty Graphics Protocol** rendering (supported by both Kitty and Ghostty) with an automatic **TrueColor half-block** fallback for other terminals.
 - **Music-Only**: Intentionally omits podcasts, audiobooks, episodes, and video.
-- **Audio Quality Hotkey**: Press `Shift+Q` (or `F2`) to cycle `Lossless` → `High (320k)` → `Medium (160k)` → `Low (96k)` live. *(Note: `librespot` currently caps Connect streams at 320 kbps Ogg Vorbis because Spotify restricts FLAC streams with proprietary DRM; `Lossless` requests the highest available stream.)*
+- **Audio Quality Hotkey**: Press `Shift+Q` (or `F2`) to cycle `High (320k)` → `Medium (160k)` → `Low (96k)` live.
 - **Clean Shutdown**: `q` or `Ctrl+C` restores the terminal, clears Kitty graphics, cancels all async tasks, and kills/reaps the audio subprocess (`pw-cat` / `paplay` / `aplay`).
 
 ## Installation (Run from `PATH`)
@@ -59,7 +59,7 @@ rustify --logout
 | `n` / `p` | Next / Previous track |
 | `←` / `→` | Seek -10s / +10s |
 | `+` / `-` | Volume up / down |
-| `Shift+Q` or `F2` | Cycle audio quality (`Lossless` / `High` / `Medium` / `Low`) |
+| `Shift+Q` or `F2` | Cycle audio quality (`High` / `Medium` / `Low`) |
 | `/` | Search music tracks |
 | `l` | Like / Unlike track |
 | `s` / `r` | Toggle Shuffle / Cycle Repeat |

@@ -566,7 +566,7 @@ impl App {
         }
     }
 
-    /// Hotkey (`Shift+Q` / `F2`): cycles Lossless -> High -> Medium -> Low -> Lossless.
+    /// Hotkey (`Shift+Q` / `F2`): cycles High -> Medium -> Low -> High.
     pub fn cycle_audio_quality(&mut self) {
         self.quality = self.quality.next();
         self.config.quality = self.quality;
@@ -790,21 +790,19 @@ mod tests {
     }
 
     #[test]
-    fn quality_hotkey_cycles_all_four_presets() {
+    fn quality_hotkey_cycles_all_three_presets() {
         let mut cfg = AppConfig::default();
-        cfg.quality = AudioQuality::Lossless;
+        cfg.quality = AudioQuality::High;
         let mut app = App::new(cfg, true);
         app.skip_splash();
 
-        assert_eq!(app.quality, AudioQuality::Lossless);
-        app.cycle_audio_quality();
         assert_eq!(app.quality, AudioQuality::High);
         app.cycle_audio_quality();
         assert_eq!(app.quality, AudioQuality::Medium);
         app.cycle_audio_quality();
         assert_eq!(app.quality, AudioQuality::Low);
         app.cycle_audio_quality();
-        assert_eq!(app.quality, AudioQuality::Lossless);
+        assert_eq!(app.quality, AudioQuality::High);
     }
 
     #[test]

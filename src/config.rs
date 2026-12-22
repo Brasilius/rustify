@@ -12,27 +12,25 @@ pub const DEFAULT_SPOTIFY_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioQuality {
-    Lossless,
     #[default]
+    #[serde(alias = "lossless")]
     High,
     Medium,
     Low,
 }
 
 impl AudioQuality {
-    /// Cycle through quality levels: Lossless -> High -> Medium -> Low -> Lossless.
+    /// Cycle through quality levels: High -> Medium -> Low -> High.
     pub fn next(self) -> Self {
         match self {
-            Self::Lossless => Self::High,
             Self::High => Self::Medium,
             Self::Medium => Self::Low,
-            Self::Low => Self::Lossless,
+            Self::Low => Self::High,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Lossless => "LOSSLESS",
             Self::High => "HIGH",
             Self::Medium => "MEDIUM",
             Self::Low => "LOW",
@@ -41,7 +39,6 @@ impl AudioQuality {
 
     pub fn detail(self) -> &'static str {
         match self {
-            Self::Lossless => "FLAC req / 320k max*",
             Self::High => "320 kbps Ogg",
             Self::Medium => "160 kbps Ogg",
             Self::Low => "96 kbps Ogg",
@@ -50,9 +47,6 @@ impl AudioQuality {
 
     pub fn toast_message(self) -> &'static str {
         match self {
-            Self::Lossless => {
-                "Audio quality: Lossless (streams max 320kbps Ogg via librespot; Spotify restricts Connect FLAC DRM)"
-            }
             Self::High => "Audio quality: High (320 kbps)",
             Self::Medium => "Audio quality: Medium (160 kbps)",
             Self::Low => "Audio quality: Low (96 kbps)",
@@ -61,8 +55,7 @@ impl AudioQuality {
 
     pub fn to_librespot_bitrate(self) -> Bitrate {
         match self {
-            // librespot 0.8 streams up to 320 kbps Ogg Vorbis; Lossless requests highest tier.
-            Self::Lossless | Self::High => Bitrate::Bitrate320,
+            Self::High => Bitrate::Bitrate320,
             Self::Medium => Bitrate::Bitrate160,
             Self::Low => Bitrate::Bitrate96,
         }
@@ -171,15 +164,13 @@ mod tests {
 
     #[test]
     fn audio_quality_cycles_in_order() {
-        assert_eq!(AudioQuality::Lossless.next(), AudioQuality::High);
         assert_eq!(AudioQuality::High.next(), AudioQuality::Medium);
         assert_eq!(AudioQuality::Medium.next(), AudioQuality::Low);
-        assert_eq!(AudioQuality::Low.next(), AudioQuality::Lossless);
+        assert_eq!(AudioQuality::Low.next(), AudioQuality::High);
     }
 
     #[test]
     fn audio_quality_maps_to_librespot_bitrate() {
-        assert_eq!(AudioQuality::Lossless.to_librespot_bitrate(), Bitrate::Bitrate320);
         assert_eq!(AudioQuality::High.to_librespot_bitrate(), Bitrate::Bitrate320);
         assert_eq!(AudioQuality::Medium.to_librespot_bitrate(), Bitrate::Bitrate160);
         assert_eq!(AudioQuality::Low.to_librespot_bitrate(), Bitrate::Bitrate96);
