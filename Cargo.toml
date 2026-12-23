@@ -28,3 +28,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 toml = "1.1"
 url = "2.5"
+
+[build-dependencies]
+# Work around upstream vergen 9.1.0 / vergen-lib mismatch in librespot-core 0.8.0's build script.
+vergen = { version = ">=9.0.0, <9.1.0", default-features = false }

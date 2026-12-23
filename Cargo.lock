@@ -2718,6 +2718,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "url",
+ "vergen",
 ]
 
 [[package]]
