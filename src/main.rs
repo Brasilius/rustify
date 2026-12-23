@@ -165,6 +165,9 @@ async fn run_event_loop(
 ) -> Result<()> {
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(60));
+    let mut watchdog = tokio::time::interval(Duration::from_secs(15));
+    // Skip the immediate zero-delay first tick.
+    watchdog.tick().await;
 
     loop {
         terminal.draw(|f| ui::render(f, app))?;
@@ -184,6 +187,11 @@ async fn run_event_loop(
             }
             _ = tick.tick() => {
                 app.on_tick();
+            }
+            _ = watchdog.tick() => {
+                if app.screen == AppScreen::Main && !app.demo_mode && app.session_authenticated {
+                    app.pending_commands.push(AppCommand::EnsureSessionAlive);
+                }
             }
             Some(msg) = msg_rx.recv() => {
                 app.handle_message(msg);
@@ -226,8 +234,7 @@ async fn run_event_loop(
 fn handle_audio_event(app: &mut App, ev: AudioEvent) {
     match ev {
         AudioEvent::Playing { position_ms } => {
-            app.is_playing = true;
-            app.position_ms = position_ms;
+            app.on_playback_started(position_ms);
         }
         AudioEvent::Paused { position_ms } => {
             app.is_playing = false;
@@ -240,8 +247,7 @@ fn handle_audio_event(app: &mut App, ev: AudioEvent) {
             app.play_next();
         }
         AudioEvent::Unavailable { uri } => {
-            app.set_toast(format!("Track unavailable: {uri}"));
-            app.play_next();
+            app.on_track_unavailable(&uri);
         }
         AudioEvent::Stopped => {
             app.is_playing = false;
@@ -493,8 +499,23 @@ fn dispatch_command(
         }
         AppCommand::PlayTrack { track, position_ms } => {
             tokio::spawn(async move {
+                let needs_reconnect = {
+                    let guard = services.audio.lock().await;
+                    guard.as_ref().is_some_and(|e| e.is_session_invalid())
+                };
+                let fallback_token = if needs_reconnect {
+                    fetch_fallback_access_token(&services).await
+                } else {
+                    None
+                };
                 let mut guard = services.audio.lock().await;
                 if let Some(engine) = guard.as_mut() {
+                    if let Err(e) = engine.ensure_session(fallback_token.as_deref()).await {
+                        let _ = msg_tx.send(AppMessage::Toast(format!(
+                            "Spotify reconnect failed: {e}"
+                        )));
+                        return;
+                    }
                     if let Err(e) = engine.load_and_play(&track.uri, position_ms, true) {
                         let _ = msg_tx.send(AppMessage::Toast(format!("Playback error: {e}")));
                     }
@@ -502,6 +523,62 @@ fn dispatch_command(
                     let _ = msg_tx.send(AppMessage::Toast(
                         "Audio engine not connected (Spotify Premium required)".into(),
                     ));
+                }
+            });
+        }
+        AppCommand::ReconnectAndPlay { track, position_ms } => {
+            tokio::spawn(async move {
+                let fallback_token = fetch_fallback_access_token(&services).await;
+                let mut guard = services.audio.lock().await;
+                if let Some(engine) = guard.as_mut() {
+                    match engine.reconnect(fallback_token.as_deref()).await {
+                        Ok(()) => {
+                            let _ = msg_tx.send(AppMessage::Toast(format!(
+                                "Reconnected — playing \"{}\"",
+                                track.title
+                            )));
+                            if let Err(e) = engine.load_and_play(&track.uri, position_ms, true) {
+                                let _ = msg_tx.send(AppMessage::Toast(format!(
+                                    "Playback error: {e}"
+                                )));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = msg_tx.send(AppMessage::Toast(format!(
+                                "Spotify reconnect failed: {e}"
+                            )));
+                            let _ = audio_tx.send(AudioEvent::Stopped);
+                        }
+                    }
+                }
+            });
+        }
+        AppCommand::EnsureSessionAlive => {
+            tokio::spawn(async move {
+                let needs_reconnect = {
+                    let guard = services.audio.lock().await;
+                    guard.as_ref().is_some_and(|e| e.is_session_invalid())
+                };
+                if !needs_reconnect {
+                    return;
+                }
+                let fallback_token = fetch_fallback_access_token(&services).await;
+                let mut guard = services.audio.lock().await;
+                if let Some(engine) = guard.as_mut()
+                    && engine.is_session_invalid()
+                {
+                    match engine.reconnect(fallback_token.as_deref()).await {
+                        Ok(()) => {
+                            let _ = msg_tx.send(AppMessage::Toast(
+                                "Spotify session refreshed in background".into(),
+                            ));
+                        }
+                        Err(e) => {
+                            let _ = msg_tx.send(AppMessage::Toast(format!(
+                                "Session dropped (will retry on next track): {e}"
+                            )));
+                        }
+                    }
                 }
             });
         }
@@ -539,8 +616,18 @@ fn dispatch_command(
             was_playing,
         } => {
             tokio::spawn(async move {
+                let needs_reconnect = {
+                    let guard = services.audio.lock().await;
+                    guard.as_ref().is_some_and(|e| e.is_session_invalid())
+                };
+                let fallback_token = if needs_reconnect {
+                    fetch_fallback_access_token(&services).await
+                } else {
+                    None
+                };
                 let mut guard = services.audio.lock().await;
                 if let Some(engine) = guard.as_mut() {
+                    let _ = engine.ensure_session(fallback_token.as_deref()).await;
                     engine.set_quality(quality, position_ms, was_playing);
                 }
             });
@@ -609,6 +696,16 @@ fn dispatch_command(
             });
         }
     }
+}
+
+async fn fetch_fallback_access_token(services: &SharedServices) -> Option<String> {
+    let api = { services.api.lock().await.clone() };
+    if let Some(api) = api
+        && let Ok(tok) = api.access_token().await
+    {
+        return Some(tok);
+    }
+    try_load_valid_token().await.map(|t| t.access_token)
 }
 
 async fn connect_and_bootstrap(

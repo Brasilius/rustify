@@ -82,6 +82,11 @@ pub enum AppCommand {
         track: Track,
         position_ms: u32,
     },
+    ReconnectAndPlay {
+        track: Track,
+        position_ms: u32,
+    },
+    EnsureSessionAlive,
     TogglePlayPause {
         play: bool,
     },
@@ -146,6 +151,9 @@ pub struct App {
     pub is_playing: bool,
     pub position_ms: u32,
     pub last_tick_instant: Instant,
+    pub retried_current_track: bool,
+    pub consecutive_unavailable: u8,
+    pub playback_stalled_by_errors: bool,
 
     // Cover art window state (right pane)
     pub cover: CoverArtState,
@@ -219,6 +227,9 @@ impl App {
             is_playing: false,
             position_ms: 0,
             last_tick_instant: Instant::now(),
+            retried_current_track: false,
+            consecutive_unavailable: 0,
+            playback_stalled_by_errors: false,
             cover: CoverArtState::new(protocol),
             cover_inner_rect: Rect::default(),
             cover_cache: HashMap::new(),
@@ -435,6 +446,8 @@ impl App {
     pub fn start_playing_track(&mut self, track: Track, position_ms: u32) {
         self.position_ms = position_ms;
         self.is_playing = true;
+        self.retried_current_track = false;
+        self.playback_stalled_by_errors = false;
         self.set_current_track(track.clone());
         if !self.demo_mode {
             self.pending_commands.push(AppCommand::PlayTrack {
@@ -442,6 +455,62 @@ impl App {
                 position_ms,
             });
         }
+    }
+
+    pub fn on_playback_started(&mut self, position_ms: u32) {
+        self.is_playing = true;
+        self.position_ms = position_ms;
+        self.retried_current_track = false;
+        self.consecutive_unavailable = 0;
+        self.playback_stalled_by_errors = false;
+    }
+
+    /// Handles `PlayerEvent::Unavailable` without causing a runaway skip cascade:
+    /// 1. First failure on a track triggers a fresh `librespot` session reconnect and retries once.
+    /// 2. If it still fails after reconnecting, skips that single track.
+    /// 3. Trips a circuit breaker after 3 consecutive failures so playback pauses cleanly.
+    pub fn on_track_unavailable(&mut self, uri: &str) {
+        const MAX_CONSECUTIVE_UNAVAILABLE: u8 = 3;
+
+        let track_opt = self
+            .current_track
+            .as_ref()
+            .filter(|t| t.uri == uri)
+            .cloned();
+        let display_name = track_opt
+            .as_ref()
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| uri.to_string());
+
+        if !self.demo_mode
+            && !self.retried_current_track
+            && let Some(track) = track_opt
+        {
+            self.retried_current_track = true;
+            self.set_toast(format!(
+                "Session hiccup on \"{display_name}\" — reconnecting to Spotify..."
+            ));
+            self.pending_commands.push(AppCommand::ReconnectAndPlay {
+                track,
+                position_ms: self.position_ms,
+            });
+            return;
+        }
+
+        self.retried_current_track = false;
+        self.consecutive_unavailable = self.consecutive_unavailable.saturating_add(1);
+
+        if self.consecutive_unavailable >= MAX_CONSECUTIVE_UNAVAILABLE {
+            self.is_playing = false;
+            self.playback_stalled_by_errors = true;
+            self.set_toast(
+                "Playback paused after repeated track errors — press Space or Enter to reconnect",
+            );
+            return;
+        }
+
+        self.set_toast(format!("Skipping unavailable track: \"{display_name}\""));
+        self.play_next();
     }
 
     pub fn set_current_track(&mut self, track: Track) {
@@ -475,6 +544,21 @@ impl App {
                 self.queue_index = 0;
                 self.start_playing_track(first, 0);
             }
+            return;
+        }
+        if self.playback_stalled_by_errors
+            && !self.demo_mode
+            && let Some(track) = self.current_track.clone()
+        {
+            self.playback_stalled_by_errors = false;
+            self.consecutive_unavailable = 0;
+            self.retried_current_track = true;
+            self.is_playing = true;
+            self.set_toast(format!("Reconnecting to play \"{}\"...", track.title));
+            self.pending_commands.push(AppCommand::ReconnectAndPlay {
+                track,
+                position_ms: self.position_ms,
+            });
             return;
         }
         self.is_playing = !self.is_playing;
@@ -813,5 +897,54 @@ mod tests {
         app.submit_search();
         assert_eq!(app.current_tracks().len(), 1);
         assert_eq!(app.current_tracks()[0].title, "Instant Crush");
+    }
+
+    #[test]
+    fn unavailable_retries_once_then_skips_and_trips_circuit_breaker() {
+        let mut app = App::new(AppConfig::default(), true);
+        app.skip_splash();
+        // Switch demo_mode off to exercise live reconnect/retry state machine.
+        app.demo_mode = false;
+        app.pending_commands.clear();
+
+        let first_uri = app.current_track.as_ref().unwrap().uri.clone();
+        let initial_idx = app.queue_index;
+
+        // 1st failure on track 0 -> reconnects & retries same track (no skip!)
+        app.on_track_unavailable(&first_uri);
+        assert_eq!(app.queue_index, initial_idx);
+        assert!(app.retried_current_track);
+        assert_eq!(app.consecutive_unavailable, 0);
+        assert!(matches!(
+            app.pending_commands.last(),
+            Some(AppCommand::ReconnectAndPlay { .. })
+        ));
+
+        // 2nd failure on track 0 (after retry) -> increments counter & skips to track 1
+        app.on_track_unavailable(&first_uri);
+        assert_eq!(app.consecutive_unavailable, 1);
+        assert_eq!(app.queue_index, initial_idx + 1);
+
+        // Track 1 fails twice -> counter becomes 2, skips to track 2
+        let second_uri = app.current_track.as_ref().unwrap().uri.clone();
+        app.on_track_unavailable(&second_uri); // retry
+        app.on_track_unavailable(&second_uri); // skip
+        assert_eq!(app.consecutive_unavailable, 2);
+        assert_eq!(app.queue_index, initial_idx + 2);
+
+        // Track 2 fails twice -> counter hits 3 -> circuit breaker pauses & stops skipping
+        let third_uri = app.current_track.as_ref().unwrap().uri.clone();
+        app.on_track_unavailable(&third_uri); // retry
+        app.on_track_unavailable(&third_uri); // trips breaker
+        assert_eq!(app.consecutive_unavailable, 3);
+        assert_eq!(app.queue_index, initial_idx + 2);
+        assert!(!app.is_playing);
+        assert!(app.playback_stalled_by_errors);
+
+        // Successful playback resets failure counters cleanly
+        app.on_playback_started(1000);
+        assert_eq!(app.consecutive_unavailable, 0);
+        assert!(!app.retried_current_track);
+        assert!(!app.playback_stalled_by_errors);
     }
 }

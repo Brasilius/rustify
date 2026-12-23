@@ -256,6 +256,7 @@ impl Drop for ManagedSubprocessSink {
 /// Manages the live `librespot` session, player, soft volume mixer, and dynamic bitrate switching.
 pub struct AudioEngine {
     session: Session,
+    cache: Option<Cache>,
     player: Arc<Player>,
     mixer: SoftMixer,
     audio_cmd: Vec<String>,
@@ -320,6 +321,7 @@ impl AudioEngine {
 
         Ok(Self {
             session,
+            cache,
             player,
             mixer,
             audio_cmd,
@@ -340,6 +342,47 @@ impl AudioEngine {
 
     pub fn session(&self) -> Session {
         self.session.clone()
+    }
+
+    pub fn is_session_invalid(&self) -> bool {
+        self.session.is_invalid()
+    }
+
+    /// Re-establishes a fresh `librespot` session and hot-swaps it into the active `Player`
+    /// without restarting the audio sink or mixer.
+    pub async fn reconnect(&mut self, fallback_access_token: Option<&str>) -> Result<()> {
+        let creds = if let Some(cached) = self.cache.as_ref().and_then(|c| c.credentials()) {
+            cached
+        } else if let Some(tok) = fallback_access_token.filter(|t| !t.is_empty()) {
+            Credentials::with_access_token(tok)
+        } else {
+            return Err(anyhow!(
+                "No cached Spotify credentials or access token available to reconnect"
+            ));
+        };
+
+        let new_session = Session::new(SessionConfig::default(), self.cache.clone());
+        new_session
+            .connect(creds, true)
+            .await
+            .context("Failed to reconnect librespot session")?;
+
+        if !self.session.is_invalid() {
+            self.session.shutdown();
+        }
+        self.player.set_session(new_session.clone());
+        self.session = new_session;
+        Ok(())
+    }
+
+    /// Reconnects automatically if the current `librespot` session has been invalidated.
+    /// Returns `Ok(true)` if a reconnection occurred.
+    pub async fn ensure_session(&mut self, fallback_access_token: Option<&str>) -> Result<bool> {
+        if self.session.is_invalid() {
+            self.reconnect(fallback_access_token).await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn username(&self) -> String {
