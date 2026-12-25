@@ -125,6 +125,149 @@ impl SpotifyApi {
             .unwrap_or(me.id))
     }
 
+    pub async fn current_user_id(&self) -> Result<String> {
+        let me: UserProfile = self.get_json("/me").await?;
+        Ok(me.id)
+    }
+
+    /// Creates a new private playlist owned by the current user.
+    pub async fn create_playlist(&self, name: &str) -> Result<Playlist> {
+        self.check_rate_limit().await?;
+        let user_id = self.current_user_id().await?;
+        let token = self.access_token().await?;
+        let url = format!("{API_BASE}/users/{user_id}/playlists");
+        let payload = serde_json::json!({
+            "name": name,
+            "public": false,
+            "description": "Created from rustify"
+        });
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&payload)
+            .send()
+            .await
+            .context("Failed to create Spotify playlist")?;
+        let status = resp.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(30);
+            self.record_rate_limit(retry_after).await;
+            return Err(anyhow!(
+                "Spotify Web API rate-limited (429, Retry-After {retry_after}s)"
+            ));
+        }
+        if status == StatusCode::FORBIDDEN {
+            return Err(anyhow!(
+                "Missing playlist-modify permission — run `rustify --logout` once to re-authorize"
+            ));
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Failed to create playlist ({status}): {body}"));
+        }
+        let created: ApiPlaylist = resp.json().await?;
+        Ok(Playlist {
+            id: created.id,
+            name: created.name,
+            owner: created
+                .owner
+                .and_then(|o| o.display_name.or(Some(o.id)))
+                .unwrap_or_else(|| "You".to_string()),
+            total_tracks: created.tracks.map(|t| t.total).unwrap_or(0),
+            cover_url: pick_cover(&created.images),
+        })
+    }
+
+    /// Adds a track URI (`spotify:track:...`) to a Spotify playlist.
+    pub async fn add_track_to_playlist(&self, playlist_id: &str, track_uri: &str) -> Result<()> {
+        self.check_rate_limit().await?;
+        let token = self.access_token().await?;
+        let url = format!("{API_BASE}/playlists/{playlist_id}/tracks");
+        let payload = serde_json::json!({ "uris": [track_uri] });
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&payload)
+            .send()
+            .await
+            .context("Failed to add track to playlist")?;
+        let status = resp.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(30);
+            self.record_rate_limit(retry_after).await;
+            return Err(anyhow!(
+                "Spotify Web API rate-limited (429, Retry-After {retry_after}s)"
+            ));
+        }
+        if status == StatusCode::FORBIDDEN {
+            return Err(anyhow!(
+                "Missing playlist-modify permission — run `rustify --logout` once to re-authorize"
+            ));
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Failed to add track to playlist ({status}): {body}"));
+        }
+        Ok(())
+    }
+
+    /// Removes a track URI (`spotify:track:...`) from a Spotify playlist.
+    pub async fn remove_track_from_playlist(
+        &self,
+        playlist_id: &str,
+        track_uri: &str,
+    ) -> Result<()> {
+        self.check_rate_limit().await?;
+        let token = self.access_token().await?;
+        let url = format!("{API_BASE}/playlists/{playlist_id}/tracks");
+        let payload = serde_json::json!({ "tracks": [{ "uri": track_uri }] });
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(&token)
+            .json(&payload)
+            .send()
+            .await
+            .context("Failed to remove track from playlist")?;
+        let status = resp.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(30);
+            self.record_rate_limit(retry_after).await;
+            return Err(anyhow!(
+                "Spotify Web API rate-limited (429, Retry-After {retry_after}s)"
+            ));
+        }
+        if status == StatusCode::FORBIDDEN {
+            return Err(anyhow!(
+                "Missing playlist-modify permission — run `rustify --logout` once to re-authorize"
+            ));
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "Failed to remove track from playlist ({status}): {body}"
+            ));
+        }
+        Ok(())
+    }
+
     /// Fetches user's music playlists.
     pub async fn user_playlists(&self) -> Result<Vec<Playlist>> {
         let page: Paging<ApiPlaylist> = self.get_json("/me/playlists?limit=50").await?;
