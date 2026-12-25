@@ -7,6 +7,7 @@ description = "Minimal terminal Spotify music player with OAuth login, Bento Box
 [dependencies]
 anyhow = "1.0"
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.6", features = ["derive"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 dirs = "6.0"
@@ -16,6 +17,7 @@ librespot-core = { version = "0.8.0", default-features = false, features = ["nat
 librespot-metadata = { version = "0.8.0", default-features = false, features = ["native-tls"] }
 librespot-playback = { version = "0.8.0", default-features = false, features = ["native-tls"] }
 librespot-protocol = "0.8.0"
+log = "0.4"
 open = "5.4"
 protobuf = "3.7"
 rand = "0.9"

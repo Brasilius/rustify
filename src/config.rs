@@ -137,6 +137,10 @@ impl AppConfig {
         Ok(Self::cache_dir()?.join("librespot"))
     }
 
+    pub fn log_path() -> Result<PathBuf> {
+        Ok(Self::cache_dir()?.join("rustify.log"))
+    }
+
     pub fn load() -> Self {
         let Ok(path) = Self::config_path() else {
             return Self::default();

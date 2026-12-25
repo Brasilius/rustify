@@ -61,7 +61,13 @@ rustify --logout
 | `+` / `-` | Volume up / down |
 | `Shift+Q` or `F2` | Cycle audio quality (`High` / `Medium` / `Low`) |
 | `/` | Search music tracks |
+| `;` | Open Track & Playlist Actions popup (add/remove/create playlist, queue, search artist) |
 | `l` | Like / Unlike track |
 | `s` / `r` | Toggle Shuffle / Cycle Repeat |
 | `g` | Toggle Kitty/Ghostty graphics vs. Half-Block fallback |
+| Media Keys | Play/Pause, Next, Previous, Stop, Seek, Volume/Mute (terminal + Linux MPRIS2 D-Bus) |
 | `q` or `Ctrl+C` | Quit and terminate all background processes |
+
+## Diagnostics & Logging
+
+Rustify writes rotating diagnostic logs (including `librespot` stream/session events and panic backtraces) to `~/.cache/rustify/rustify.log` (override with `--log-file <path>` or `RUSTIFY_LOG=debug`).

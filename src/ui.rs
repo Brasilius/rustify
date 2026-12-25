@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
-use crate::app::{App, AppScreen, FocusPane, LoginState};
+use crate::app::{App, AppScreen, FocusPane, InteractionModal, InteractionStep, LoginState};
 use crate::config::AudioQuality;
 use crate::cover::CoverProtocol;
 use crate::model::format_ms;
@@ -42,6 +42,9 @@ pub fn render(f: &mut Frame, app: &mut App) {
         }
         AppScreen::Main => {
             render_main_bento(f, app, area);
+            if let Some(modal) = app.interaction_modal.clone() {
+                render_interaction_modal(f, app, &modal, area);
+            }
         }
     }
 }
@@ -462,8 +465,18 @@ fn render_now_playing_card(f: &mut Frame, app: &App, area: Rect) {
         None => ("Nothing playing", "Select a track and press Enter", 0, false),
     };
 
-    let status_icon = if app.is_playing { "▶" } else { "⏸" };
-    let eq_mini = if app.is_playing {
+    let status_icon = if app.playback_buffering {
+        let spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        let _ = spinner;
+        "◌"
+    } else if app.is_playing {
+        "▶"
+    } else {
+        "⏸"
+    };
+    let eq_mini = if app.playback_buffering {
+        "BUFFERING"
+    } else if app.is_playing {
         let frames = ["▁▄▂▆", "▃▆▄▂", "▆▂▅▃", "▂▅▆▄", "▄▃▂▅"];
         frames[(app.tick_count as usize / 2) % frames.len()]
     } else {
@@ -796,7 +809,28 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let line = if app.search_mode {
+    let line = if let Some(modal) = &app.interaction_modal {
+        match &modal.step {
+            InteractionStep::CreatePlaylist { .. } => Line::from(vec![
+                key_pill(" Enter "),
+                Span::styled(" Create playlist  ", Style::default().fg(TEXT_MUTED)),
+                key_pill(" Esc "),
+                Span::styled(" Back  ", Style::default().fg(TEXT_MUTED)),
+                key_pill(" Ctrl+C "),
+                Span::styled(" Quit", Style::default().fg(TEXT_MUTED)),
+            ]),
+            _ => Line::from(vec![
+                key_pill(" j/k "),
+                Span::styled(" Select  ", Style::default().fg(TEXT_MUTED)),
+                key_pill(" Enter "),
+                Span::styled(" Confirm  ", Style::default().fg(TEXT_MUTED)),
+                key_pill(" Esc "),
+                Span::styled(" Close  ", Style::default().fg(TEXT_MUTED)),
+                key_pill(" Ctrl+C "),
+                Span::styled(" Quit", Style::default().fg(TEXT_MUTED)),
+            ]),
+        }
+    } else if app.search_mode {
         Line::from(vec![
             key_pill(" Enter "),
             Span::styled(" Search music  ", Style::default().fg(TEXT_MUTED)),
@@ -813,6 +847,8 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(" Skip ", Style::default().fg(TEXT_MUTED)),
             key_pill(" ←/→ "),
             Span::styled(" Seek ", Style::default().fg(TEXT_MUTED)),
+            key_pill(" ; "),
+            Span::styled(" Actions ", Style::default().fg(TEXT_MUTED)),
             key_pill(" +/- "),
             Span::styled(" Vol ", Style::default().fg(TEXT_MUTED)),
             key_pill(" Shift+Q "),
@@ -821,8 +857,6 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(" Search ", Style::default().fg(TEXT_MUTED)),
             key_pill(" l "),
             Span::styled(" Like ", Style::default().fg(TEXT_MUTED)),
-            key_pill(" g "),
-            Span::styled(" Art ", Style::default().fg(TEXT_MUTED)),
             key_pill(" Tab "),
             Span::styled(" Pane ", Style::default().fg(TEXT_MUTED)),
             key_pill(" q "),
@@ -830,6 +864,212 @@ fn render_footer(f: &mut Frame, app: &App, area: Rect) {
         ])
     };
     f.render_widget(Paragraph::new(line), area);
+}
+
+/// Centered TUI interaction popup (`;` right-side homerow hotkey) for track & playlist actions.
+fn render_interaction_modal(f: &mut Frame, app: &App, modal: &InteractionModal, area: Rect) {
+    let accent = app.cover.accent;
+    let card_w = area.width.min(62).max(38.min(area.width));
+    let card_h = match &modal.step {
+        InteractionStep::Menu { actions, .. } => (actions.len() as u16 + 7).min(area.height),
+        InteractionStep::PickPlaylist { playlists, .. } => {
+            (playlists.len() as u16 + 8).clamp(9, 18).min(area.height)
+        }
+        InteractionStep::CreatePlaylist { .. } => 11u16.min(area.height),
+    };
+    let popup = centered_rect(card_w, card_h, area);
+
+    f.render_widget(Clear, popup);
+
+    let title = match &modal.step {
+        InteractionStep::Menu { .. } => " Track & Playlist Actions ",
+        InteractionStep::PickPlaylist { .. } => " Add to Playlist ",
+        InteractionStep::CreatePlaylist { .. } => " Create New Playlist ",
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(accent))
+        .style(Style::default().bg(BG_CARD))
+        .title(Span::styled(
+            title,
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+
+    if inner.width < 10 || inner.height < 4 {
+        return;
+    }
+
+    let padded = Rect {
+        x: inner.x + 1,
+        y: inner.y,
+        width: inner.width.saturating_sub(2),
+        height: inner.height,
+    };
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2), // Track context header
+            Constraint::Fill(1),   // Menu / playlist list / input
+            Constraint::Length(1), // Modal hint line
+        ])
+        .split(padded);
+
+    let max_w = sections[0].width as usize;
+    let header_lines = if let Some(track) = &modal.target_track {
+        vec![
+            Line::from(vec![
+                Span::styled("♪ ", Style::default().fg(accent)),
+                Span::styled(
+                    truncate_str(&track.title, max_w.saturating_sub(2)),
+                    Style::default()
+                        .fg(TEXT_PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(Span::styled(
+                truncate_str(&format!("  {} · {}", track.artist, track.album), max_w),
+                Style::default().fg(TEXT_MUTED),
+            )),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(
+                "Library Actions",
+                Style::default()
+                    .fg(TEXT_PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "No track selected",
+                Style::default().fg(TEXT_MUTED),
+            )),
+        ]
+    };
+    f.render_widget(Paragraph::new(header_lines), sections[0]);
+
+    let target_liked = modal.target_track.as_ref().is_some_and(|t| t.liked);
+
+    match &modal.step {
+        InteractionStep::Menu { actions, selected } => {
+            let items: Vec<ListItem> = actions
+                .iter()
+                .enumerate()
+                .map(|(i, act)| {
+                    let is_sel = i == *selected;
+                    let style = if is_sel {
+                        Style::default()
+                            .fg(TEXT_PRIMARY)
+                            .bg(BG_ELEVATED)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(TEXT_PRIMARY)
+                    };
+                    let prefix = if is_sel { "▎ " } else { "  " };
+                    ListItem::new(Line::from(Span::styled(
+                        format!("{prefix}{}", act.label(target_liked)),
+                        style,
+                    )))
+                })
+                .collect();
+            f.render_widget(List::new(items), sections[1]);
+        }
+        InteractionStep::PickPlaylist {
+            playlists,
+            selected,
+        } => {
+            let mut items: Vec<ListItem> = playlists
+                .iter()
+                .enumerate()
+                .map(|(i, pl)| {
+                    let is_sel = i == *selected;
+                    let style = if is_sel {
+                        Style::default()
+                            .fg(TEXT_PRIMARY)
+                            .bg(BG_ELEVATED)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(TEXT_PRIMARY)
+                    };
+                    let prefix = if is_sel { "▎ " } else { "  " };
+                    ListItem::new(Line::from(Span::styled(
+                        format!(
+                            "{prefix}♪  {} ({} tracks)",
+                            truncate_str(&pl.name, max_w.saturating_sub(18)),
+                            pl.total_tracks
+                        ),
+                        style,
+                    )))
+                })
+                .collect();
+
+            let create_idx = playlists.len();
+            let create_sel = *selected == create_idx;
+            let create_style = if create_sel {
+                Style::default()
+                    .fg(accent)
+                    .bg(BG_ELEVATED)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(accent)
+            };
+            let prefix = if create_sel { "▎ " } else { "  " };
+            items.push(ListItem::new(Line::from(Span::styled(
+                format!("{prefix}＋  Create New Playlist & Add Track..."),
+                create_style,
+            ))));
+
+            f.render_widget(List::new(items), sections[1]);
+        }
+        InteractionStep::CreatePlaylist {
+            name_input,
+            add_target_track,
+        } => {
+            let sub = if *add_target_track && modal.target_track.is_some() {
+                "New playlist name (selected track will be added):"
+            } else {
+                "New playlist name:"
+            };
+            let lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(sub, Style::default().fg(TEXT_MUTED))),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled(" > ", Style::default().fg(accent).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!("{name_input}_"),
+                        Style::default()
+                            .fg(TEXT_PRIMARY)
+                            .bg(BG_ELEVATED)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+            ];
+            f.render_widget(Paragraph::new(lines), sections[1]);
+        }
+    }
+
+    let hint = match &modal.step {
+        InteractionStep::CreatePlaylist { .. } => Line::from(vec![
+            key_pill(" Enter "),
+            Span::styled(" Create  ", Style::default().fg(TEXT_MUTED)),
+            key_pill(" Esc "),
+            Span::styled(" Back", Style::default().fg(TEXT_MUTED)),
+        ]),
+        _ => Line::from(vec![
+            key_pill(" j/k "),
+            Span::styled(" Move  ", Style::default().fg(TEXT_MUTED)),
+            key_pill(" Enter "),
+            Span::styled(" Select  ", Style::default().fg(TEXT_MUTED)),
+            key_pill(" Esc "),
+            Span::styled(" Back", Style::default().fg(TEXT_MUTED)),
+        ]),
+    };
+    f.render_widget(Paragraph::new(hint), sections[2]);
 }
 
 fn key_pill(label: &'static str) -> Span<'static> {
@@ -916,6 +1156,20 @@ mod tests {
 
         // 3. Main Bento Box screen
         app.screen = AppScreen::Main;
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        // 4. Buffering state + Interaction modal (Menu, PickPlaylist, CreatePlaylist)
+        app.playback_buffering = true;
+        app.open_interaction_modal();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        app.interaction_confirm(); // PickPlaylist
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        app.interaction_back();
+        app.interaction_move_down(); // CreatePlaylist
+        app.interaction_confirm();
+        app.interaction_push_char('X');
         terminal.draw(|f| render(f, &mut app)).unwrap();
     }
 }

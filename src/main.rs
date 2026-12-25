@@ -3,18 +3,23 @@ mod audio;
 mod auth;
 mod config;
 mod cover;
+mod logging;
+mod media_keys;
 mod model;
 mod spclient_library;
 mod spotify_api;
 mod ui;
 
 use std::io::{self, Stdout, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaKeyCode,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -25,12 +30,13 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{App, AppCommand, AppMessage, AppScreen, LoginState};
+use crate::app::{App, AppCommand, AppMessage, AppScreen, InteractionStep, LoginState};
 use crate::audio::{AudioEngine, AudioEvent};
 use crate::auth::{
     PendingBrowserAuth, StoredToken, has_cached_librespot_credentials, try_load_valid_token,
 };
 use crate::config::AppConfig;
+use crate::media_keys::{MediaControlEvent, MediaControlsBridge};
 use crate::spclient_library::SpClientLibrary;
 use crate::spotify_api::SpotifyApi;
 
@@ -52,6 +58,10 @@ struct Cli {
     /// Override the raw PCM audio output command (default auto-detects pw-cat / paplay / aplay)
     #[arg(long)]
     audio_cmd: Option<String>,
+
+    /// Path to write structured diagnostic logs (default: ~/.cache/rustify/rustify.log)
+    #[arg(long)]
+    log_file: Option<PathBuf>,
 }
 
 struct SharedServices {
@@ -75,7 +85,9 @@ impl SharedServices {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let _log_path = logging::init(cli.log_file.as_deref());
     if cli.logout {
+        log::info!("Clearing cached Spotify credentials (--logout)");
         let _ = StoredToken::clear();
     }
 
@@ -92,9 +104,21 @@ async fn main() -> Result<()> {
         initial_volume: config.volume,
     });
 
-    // Install panic hook that restores terminal & clears Kitty graphics cleanly.
+    // Install panic hook that logs the full panic + backtrace to file and restores terminal cleanly.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic payload>");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        logging::log_panic(payload, &location, &bt);
         restore_terminal_best_effort();
         default_hook(info);
     }));
@@ -104,6 +128,8 @@ async fn main() -> Result<()> {
 
     let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<AppMessage>();
     let (audio_tx, mut audio_rx) = mpsc::unbounded_channel::<AudioEvent>();
+    let (media_tx, mut media_rx) = mpsc::unbounded_channel::<MediaControlEvent>();
+    let mut media_bridge = MediaControlsBridge::spawn(media_tx, cancel.clone());
 
     let mut app = App::new(config, cli.demo);
 
@@ -140,9 +166,12 @@ async fn main() -> Result<()> {
         &mut msg_rx,
         audio_tx,
         &mut audio_rx,
+        &mut media_rx,
+        &mut media_bridge,
     )
     .await;
 
+    log::info!("Shutting down rustify cleanly");
     // Guaranteed clean teardown: cancel all tasks, kill librespot + audio subprocess, clear Kitty gfx, restore TTY.
     cancel.cancel();
     services.shutdown().await;
@@ -162,6 +191,8 @@ async fn run_event_loop(
     msg_rx: &mut mpsc::UnboundedReceiver<AppMessage>,
     audio_tx: mpsc::UnboundedSender<AudioEvent>,
     audio_rx: &mut mpsc::UnboundedReceiver<AudioEvent>,
+    media_rx: &mut mpsc::UnboundedReceiver<MediaControlEvent>,
+    media_bridge: &mut MediaControlsBridge,
 ) -> Result<()> {
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(60));
@@ -172,10 +203,11 @@ async fn run_event_loop(
     loop {
         terminal.draw(|f| ui::render(f, app))?;
 
-        let show_cover = app.screen == AppScreen::Main;
+        let show_cover = app.screen == AppScreen::Main && app.interaction_modal.is_none();
         let rect = app.cover_inner_rect;
         app.cover
             .sync_kitty(terminal.backend_mut(), rect, show_cover);
+        media_bridge.update(app.media_snapshot());
 
         if app.should_quit {
             break;
@@ -199,6 +231,9 @@ async fn run_event_loop(
             Some(audio_ev) = audio_rx.recv() => {
                 handle_audio_event(app, audio_ev);
             }
+            Some(media_ev) = media_rx.recv() => {
+                app.handle_media_control(media_ev);
+            }
             maybe_event = events.next() => {
                 match maybe_event {
                     Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
@@ -207,7 +242,11 @@ async fn run_event_loop(
                     Some(Ok(Event::Resize(_, _))) => {
                         // Kitty cover will automatically re-sync to the new rect on next frame.
                     }
-                    Some(Err(_)) | None => {
+                    Some(Err(e)) => {
+                        log::error!("Terminal event stream error: {e}");
+                        app.should_quit = true;
+                    }
+                    None => {
                         app.should_quit = true;
                     }
                     _ => {}
@@ -216,7 +255,7 @@ async fn run_event_loop(
         }
 
         // Dispatch any async commands queued by the state machine.
-        let commands: Vec<AppCommand> = app.pending_commands.drain(..).collect();
+        let commands = std::mem::take(&mut app.pending_commands);
         for cmd in commands {
             dispatch_command(
                 cmd,
@@ -233,15 +272,20 @@ async fn run_event_loop(
 
 fn handle_audio_event(app: &mut App, ev: AudioEvent) {
     match ev {
+        AudioEvent::Loading { uri, position_ms } => {
+            app.on_audio_loading(&uri, position_ms);
+        }
         AudioEvent::Playing { position_ms } => {
             app.on_playback_started(position_ms);
         }
         AudioEvent::Paused { position_ms } => {
-            app.is_playing = false;
-            app.position_ms = position_ms;
+            app.on_playback_paused(position_ms);
         }
         AudioEvent::Position { position_ms } => {
-            app.position_ms = position_ms;
+            app.on_position_update(position_ms);
+        }
+        AudioEvent::Seeked { position_ms } => {
+            app.on_seek_confirmed(position_ms);
         }
         AudioEvent::EndOfTrack => {
             app.play_next();
@@ -251,7 +295,29 @@ fn handle_audio_event(app: &mut App, ev: AudioEvent) {
         }
         AudioEvent::Stopped => {
             app.is_playing = false;
+            app.playback_buffering = false;
+            app.seek_pending_since = None;
         }
+        AudioEvent::SessionDisconnected => {
+            app.on_session_disconnected();
+        }
+    }
+}
+
+fn map_terminal_media_key(media: MediaKeyCode) -> Option<MediaControlEvent> {
+    match media {
+        MediaKeyCode::Play => Some(MediaControlEvent::Play),
+        MediaKeyCode::Pause => Some(MediaControlEvent::Pause),
+        MediaKeyCode::PlayPause => Some(MediaControlEvent::Toggle),
+        MediaKeyCode::Stop => Some(MediaControlEvent::Stop),
+        MediaKeyCode::TrackNext => Some(MediaControlEvent::Next),
+        MediaKeyCode::TrackPrevious => Some(MediaControlEvent::Previous),
+        MediaKeyCode::FastForward => Some(MediaControlEvent::SeekDeltaMs(10_000)),
+        MediaKeyCode::Rewind => Some(MediaControlEvent::SeekDeltaMs(-10_000)),
+        MediaKeyCode::RaiseVolume => Some(MediaControlEvent::VolumeUp),
+        MediaKeyCode::LowerVolume => Some(MediaControlEvent::VolumeDown),
+        MediaKeyCode::MuteVolume => Some(MediaControlEvent::ToggleMute),
+        _ => None,
     }
 }
 
@@ -260,6 +326,14 @@ fn handle_key_event(app: &mut App, key: KeyEvent, out: &mut impl Write) {
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
     {
         app.should_quit = true;
+        return;
+    }
+
+    // Hardware/terminal media keys work globally regardless of modal/search state.
+    if let KeyCode::Media(media_code) = key.code {
+        if let Some(ev) = map_terminal_media_key(media_code) {
+            app.handle_media_control(ev);
+        }
         return;
     }
 
@@ -291,6 +365,30 @@ fn handle_key_event(app: &mut App, key: KeyEvent, out: &mut impl Write) {
             _ => {}
         },
         AppScreen::Main => {
+            // Centered TUI interaction modal (`;` right-side homerow hotkey) captures keys while open.
+            if let Some(modal) = &app.interaction_modal {
+                let is_text_input = matches!(modal.step, InteractionStep::CreatePlaylist { .. });
+                if is_text_input {
+                    match key.code {
+                        KeyCode::Esc => app.interaction_back(),
+                        KeyCode::Enter => app.interaction_confirm(),
+                        KeyCode::Backspace => app.interaction_pop_char(),
+                        KeyCode::Char(c) => app.interaction_push_char(c),
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char(';') => app.interaction_back(),
+                        KeyCode::Up | KeyCode::Char('k') => app.interaction_move_up(),
+                        KeyCode::Down | KeyCode::Char('j') => app.interaction_move_down(),
+                        KeyCode::Enter => app.interaction_confirm(),
+                        KeyCode::Char('q') => app.close_interaction_modal(),
+                        _ => {}
+                    }
+                }
+                return;
+            }
+
             if app.search_mode {
                 match key.code {
                     KeyCode::Esc => {
@@ -314,6 +412,8 @@ fn handle_key_event(app: &mut App, key: KeyEvent, out: &mut impl Write) {
                 KeyCode::Char('q') => app.should_quit = true,
                 // Audio quality hotkey: Shift+Q (uppercase 'Q') or F2
                 KeyCode::Char('Q') | KeyCode::F(2) => app.cycle_audio_quality(),
+                // Right-side homerow hotkey (`;`) opens the TUI track/playlist interaction popup
+                KeyCode::Char(';') => app.open_interaction_modal(),
                 KeyCode::Tab | KeyCode::BackTab => app.cycle_focus(),
                 KeyCode::Up | KeyCode::Char('k') => app.move_up(),
                 KeyCode::Down | KeyCode::Char('j') => app.move_down(),
@@ -553,27 +653,66 @@ fn dispatch_command(
                 }
             });
         }
+        AppCommand::RecoverPlayback {
+            track,
+            position_ms,
+            play,
+            force_reconnect,
+        } => {
+            tokio::spawn(async move {
+                let needs_token = {
+                    let guard = services.audio.lock().await;
+                    force_reconnect || guard.as_ref().is_some_and(|e| e.is_session_invalid())
+                };
+                let fallback_token = if needs_token {
+                    fetch_fallback_access_token(&services).await
+                } else {
+                    None
+                };
+                let mut guard = services.audio.lock().await;
+                if let Some(engine) = guard.as_mut()
+                    && let Err(e) = engine
+                        .recover_and_load(
+                            &track.uri,
+                            position_ms,
+                            play,
+                            force_reconnect,
+                            fallback_token.as_deref(),
+                        )
+                        .await
+                {
+                    log::error!("Playback recovery failed for {}: {e}", track.uri);
+                    let _ = msg_tx.send(AppMessage::Toast(format!(
+                        "Playback recovery failed: {e}"
+                    )));
+                    let _ = audio_tx.send(AudioEvent::Stopped);
+                }
+            });
+        }
         AppCommand::EnsureSessionAlive => {
             tokio::spawn(async move {
-                let needs_reconnect = {
+                let unhealthy = {
                     let guard = services.audio.lock().await;
-                    guard.as_ref().is_some_and(|e| e.is_session_invalid())
+                    guard.as_ref().is_some_and(|e| e.is_unhealthy())
                 };
-                if !needs_reconnect {
+                if !unhealthy {
                     return;
                 }
+                log::warn!("Watchdog detected unhealthy audio engine; refreshing session/player");
                 let fallback_token = fetch_fallback_access_token(&services).await;
                 let mut guard = services.audio.lock().await;
                 if let Some(engine) = guard.as_mut()
-                    && engine.is_session_invalid()
+                    && engine.is_unhealthy()
                 {
-                    match engine.reconnect(fallback_token.as_deref()).await {
-                        Ok(()) => {
+                    match engine.ensure_session(fallback_token.as_deref()).await {
+                        Ok(true) => {
                             let _ = msg_tx.send(AppMessage::Toast(
                                 "Spotify session refreshed in background".into(),
                             ));
                         }
+                        Ok(false) => {}
                         Err(e) => {
+                            log::warn!("Background session refresh failed: {e}");
                             let _ = msg_tx.send(AppMessage::Toast(format!(
                                 "Session dropped (will retry on next track): {e}"
                             )));
@@ -596,6 +735,28 @@ fn dispatch_command(
         }
         AppCommand::SeekMs(position_ms) => {
             tokio::spawn(async move {
+                let unhealthy = {
+                    let guard = services.audio.lock().await;
+                    guard.as_ref().is_some_and(|e| e.is_unhealthy())
+                };
+                if unhealthy {
+                    log::warn!(
+                        "SeekMs({position_ms}) intercepted unhealthy engine; rebuilding session/player"
+                    );
+                    let fallback_token = fetch_fallback_access_token(&services).await;
+                    let mut guard = services.audio.lock().await;
+                    if let Some(engine) = guard.as_mut() {
+                        if let Err(e) = engine.ensure_session(fallback_token.as_deref()).await {
+                            log::error!("Seek recovery failed: {e}");
+                            let _ = msg_tx.send(AppMessage::Toast(format!(
+                                "Seek reconnect failed: {e}"
+                            )));
+                            return;
+                        }
+                        engine.seek(position_ms);
+                    }
+                    return;
+                }
                 let guard = services.audio.lock().await;
                 if let Some(engine) = guard.as_ref() {
                     engine.seek(position_ms);
@@ -683,6 +844,9 @@ fn dispatch_command(
             tokio::spawn(async move {
                 let api = { services.api.lock().await.clone() };
                 let Some(api) = api else {
+                    let _ = msg_tx.send(AppMessage::Toast(
+                        "Like requires an active Spotify Web API session".into(),
+                    ));
                     return;
                 };
                 match api.set_track_liked(&track_id, liked).await {
@@ -690,7 +854,114 @@ fn dispatch_command(
                         let _ = msg_tx.send(AppMessage::LikeToggled { track_id, liked });
                     }
                     Err(e) => {
+                        log::warn!("ToggleLike failed: {e}");
                         let _ = msg_tx.send(AppMessage::Toast(format!("Like failed: {e}")));
+                    }
+                }
+            });
+        }
+        AppCommand::CreatePlaylist {
+            name,
+            initial_track,
+        } => {
+            tokio::spawn(async move {
+                let api = { services.api.lock().await.clone() };
+                let Some(api) = api else {
+                    let _ = msg_tx.send(AppMessage::Toast(
+                        "Creating playlists requires a Web API login (run `rustify --logout` to re-auth)".into(),
+                    ));
+                    return;
+                };
+                match api.create_playlist(&name).await {
+                    Ok(mut playlist) => {
+                        let mut added_track = None;
+                        if let Some(track) = initial_track {
+                            match api.add_track_to_playlist(&playlist.id, &track.uri).await {
+                                Ok(()) => {
+                                    playlist.total_tracks = 1;
+                                    added_track = Some(track);
+                                }
+                                Err(e) => {
+                                    log::warn!("Created playlist but failed to add track: {e}");
+                                    let _ = msg_tx.send(AppMessage::Toast(format!(
+                                        "Created \"{name}\", but failed to add track: {e}"
+                                    )));
+                                }
+                            }
+                        }
+                        let _ = msg_tx.send(AppMessage::PlaylistCreated {
+                            playlist,
+                            added_track,
+                        });
+                    }
+                    Err(e) => {
+                        log::warn!("CreatePlaylist failed: {e}");
+                        let _ = msg_tx.send(AppMessage::Toast(format!(
+                            "Create playlist failed: {e}"
+                        )));
+                    }
+                }
+            });
+        }
+        AppCommand::AddTrackToPlaylist {
+            playlist_id,
+            playlist_name,
+            track,
+        } => {
+            tokio::spawn(async move {
+                let api = { services.api.lock().await.clone() };
+                let Some(api) = api else {
+                    let _ = msg_tx.send(AppMessage::Toast(
+                        "Playlist edits require a Web API login (run `rustify --logout` to re-auth)".into(),
+                    ));
+                    return;
+                };
+                match api.add_track_to_playlist(&playlist_id, &track.uri).await {
+                    Ok(()) => {
+                        let _ = msg_tx.send(AppMessage::TrackAddedToPlaylist {
+                            playlist_id,
+                            playlist_name,
+                            track,
+                        });
+                    }
+                    Err(e) => {
+                        log::warn!("AddTrackToPlaylist failed: {e}");
+                        let _ = msg_tx.send(AppMessage::Toast(format!(
+                            "Add to playlist failed: {e}"
+                        )));
+                    }
+                }
+            });
+        }
+        AppCommand::RemoveTrackFromPlaylist {
+            playlist_id,
+            playlist_name,
+            track,
+        } => {
+            tokio::spawn(async move {
+                let api = { services.api.lock().await.clone() };
+                let Some(api) = api else {
+                    let _ = msg_tx.send(AppMessage::Toast(
+                        "Playlist edits require a Web API login (run `rustify --logout` to re-auth)".into(),
+                    ));
+                    return;
+                };
+                match api
+                    .remove_track_from_playlist(&playlist_id, &track.uri)
+                    .await
+                {
+                    Ok(()) => {
+                        let _ = msg_tx.send(AppMessage::TrackRemovedFromPlaylist {
+                            playlist_id,
+                            playlist_name,
+                            track_id: track.id,
+                        });
+                    }
+                    Err(e) => {
+                        log::warn!("RemoveTrackFromPlaylist failed: {e}");
+                        let _ = msg_tx.send(AppMessage::Toast(format!(
+                            "Remove from playlist failed: {e}"
+                        )));
                     }
                 }
             });
@@ -861,8 +1132,10 @@ mod tests {
     #[test]
     fn key_events_follow_spec_state_machine() {
         let mut out = Vec::new();
-        let mut cfg = AppConfig::default();
-        cfg.quality = AudioQuality::High;
+        let cfg = AppConfig {
+            quality: AudioQuality::High,
+            ..Default::default()
+        };
         let mut app = App::new(cfg, true);
 
         // Splash -> any key skips to Main (in demo mode)
@@ -899,5 +1172,45 @@ mod tests {
             &mut out,
         );
         assert!(app2.should_quit);
+    }
+
+    #[test]
+    fn terminal_media_keys_and_interaction_hotkey_work_end_to_end() {
+        let mut out = Vec::new();
+        let mut app = App::new(AppConfig::default(), true);
+        app.skip_splash();
+        assert!(app.is_playing);
+
+        // Terminal MediaKeyCode::PlayPause toggles playback
+        handle_key_event(
+            &mut app,
+            KeyEvent::new(KeyCode::Media(MediaKeyCode::PlayPause), KeyModifiers::NONE),
+            &mut out,
+        );
+        assert!(!app.is_playing);
+
+        // Terminal MediaKeyCode::TrackNext advances to next track
+        let prev_id = app.current_track.as_ref().unwrap().id.clone();
+        handle_key_event(
+            &mut app,
+            KeyEvent::new(KeyCode::Media(MediaKeyCode::TrackNext), KeyModifiers::NONE),
+            &mut out,
+        );
+        assert_ne!(app.current_track.as_ref().unwrap().id, prev_id);
+        assert!(app.is_playing);
+
+        // Right-side homerow hotkey `;` opens interaction modal; Esc closes it
+        handle_key_event(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(';'), KeyModifiers::NONE),
+            &mut out,
+        );
+        assert!(app.interaction_modal.is_some());
+        handle_key_event(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut out,
+        );
+        assert!(app.interaction_modal.is_none());
     }
 }

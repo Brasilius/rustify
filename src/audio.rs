@@ -24,12 +24,15 @@ use crate::config::{AppConfig, AudioQuality};
 /// Events forwarded from the librespot audio player into the TUI loop.
 #[derive(Debug, Clone)]
 pub enum AudioEvent {
+    Loading { uri: String, position_ms: u32 },
     Playing { position_ms: u32 },
     Paused { position_ms: u32 },
     Position { position_ms: u32 },
+    Seeked { position_ms: u32 },
     EndOfTrack,
     Unavailable { uri: String },
     Stopped,
+    SessionDisconnected,
 }
 
 /// Shared handle to the active audio output child process so exit (`q` / `Ctrl-C`) always reaps it.
@@ -148,8 +151,14 @@ impl ManagedSubprocessSink {
             .unwrap_or_else(|e| e.into_inner());
 
         if let Some(child) = slot.as_mut() {
-            if matches!(child.try_wait(), Ok(None)) {
-                return Ok(());
+            match child.try_wait() {
+                Ok(None) => return Ok(()),
+                Ok(Some(status)) => {
+                    log::warn!("Audio subprocess exited unexpectedly ({status}); respawning");
+                }
+                Err(e) => {
+                    log::warn!("Audio subprocess wait error ({e}); respawning");
+                }
             }
             if let Some(mut dead) = slot.take() {
                 drop(dead.stdin.take());
@@ -162,6 +171,7 @@ impl ManagedSubprocessSink {
             return Err(SinkError::InvalidParams("Empty audio output command".into()));
         };
 
+        log::debug!("Spawning audio subprocess: {} {:?}", program, args);
         let child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -169,6 +179,7 @@ impl ManagedSubprocessSink {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| {
+                log::error!("Failed to launch audio backend `{program}`: {e}");
                 SinkError::NotConnected(format!("Failed to launch audio backend `{program}`: {e}"))
             })?;
 
@@ -198,8 +209,10 @@ impl ManagedSubprocessSink {
             match write_res {
                 Ok(0) => {
                     if restarted {
+                        log::error!("Audio subprocess closed stdin repeatedly; aborting write");
                         return Err(SinkError::OnWrite("Audio subprocess closed stdin".into()));
                     }
+                    log::warn!("Audio subprocess closed stdin; restarting sink");
                     self.kill_child();
                     restarted = true;
                 }
@@ -209,8 +222,10 @@ impl ManagedSubprocessSink {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
                     if restarted {
+                        log::error!("Audio write failed after sink restart: {e}");
                         return Err(SinkError::OnWrite(format!("Audio write failed: {e}")));
                     }
+                    log::warn!("Audio write error ({e}); restarting audio subprocess");
                     self.kill_child();
                     restarted = true;
                 }
@@ -348,9 +363,40 @@ impl AudioEngine {
         self.session.is_invalid()
     }
 
+    pub fn is_unhealthy(&self) -> bool {
+        self.session.is_invalid() || self.player.is_invalid()
+    }
+
+    /// Tears down the current `Player` (and any wedged decoder/audio subprocess) and spawns a fresh one.
+    pub fn rebuild_player(&mut self) {
+        log::info!(
+            "Rebuilding librespot Player (quality={:?}, session_invalid={}, player_invalid={})",
+            self.quality,
+            self.session.is_invalid(),
+            self.player.is_invalid()
+        );
+        self.player.stop();
+        if let Some(handle) = self.event_task.take() {
+            handle.abort();
+        }
+        self.child_guard.kill_all();
+
+        let (player, event_task) = spawn_player(
+            &self.session,
+            &self.mixer,
+            self.quality,
+            self.audio_cmd.clone(),
+            self.child_guard.clone(),
+            self.event_tx.clone(),
+        );
+        self.player = player;
+        self.event_task = Some(event_task);
+    }
+
     /// Re-establishes a fresh `librespot` session and hot-swaps it into the active `Player`
-    /// without restarting the audio sink or mixer.
+    /// (rebuilding the player if its internal thread exited).
     pub async fn reconnect(&mut self, fallback_access_token: Option<&str>) -> Result<()> {
+        log::info!("Reconnecting librespot session...");
         let creds = if let Some(cached) = self.cache.as_ref().and_then(|c| c.credentials()) {
             cached
         } else if let Some(tok) = fallback_access_token.filter(|t| !t.is_empty()) {
@@ -370,9 +416,38 @@ impl AudioEngine {
         if !self.session.is_invalid() {
             self.session.shutdown();
         }
-        self.player.set_session(new_session.clone());
-        self.session = new_session;
+        self.session = new_session.clone();
+        if self.player.is_invalid() {
+            log::warn!("librespot Player thread had terminated; respawning Player");
+            self.rebuild_player();
+        } else {
+            self.player.set_session(new_session);
+        }
+        log::info!("librespot session reconnected successfully");
         Ok(())
+    }
+
+    /// Full crash-proof recovery for mid-play buffering stalls or seeks during a stall:
+    /// optionally reconnects the session, rebuilds the `Player` to discard any wedged CDN stream
+    /// or decoder state, and cleanly reloads the track at `position_ms`.
+    pub async fn recover_and_load(
+        &mut self,
+        uri: &str,
+        position_ms: u32,
+        start_playing: bool,
+        force_reconnect: bool,
+        fallback_access_token: Option<&str>,
+    ) -> Result<()> {
+        log::warn!(
+            "Recovering playback: uri={uri}, position_ms={position_ms}, start_playing={start_playing}, force_reconnect={force_reconnect}, session_invalid={}, player_invalid={}",
+            self.session.is_invalid(),
+            self.player.is_invalid()
+        );
+        if force_reconnect || self.session.is_invalid() {
+            self.reconnect(fallback_access_token).await?;
+        }
+        self.rebuild_player();
+        self.load_and_play(uri, position_ms, start_playing)
     }
 
     /// Reconnects automatically if the current `librespot` session has been invalidated.
@@ -380,6 +455,11 @@ impl AudioEngine {
     pub async fn ensure_session(&mut self, fallback_access_token: Option<&str>) -> Result<bool> {
         if self.session.is_invalid() {
             self.reconnect(fallback_access_token).await?;
+            return Ok(true);
+        }
+        if self.player.is_invalid() {
+            log::warn!("ensure_session detected dead Player thread; rebuilding");
+            self.rebuild_player();
             return Ok(true);
         }
         Ok(false)
@@ -395,22 +475,32 @@ impl AudioEngine {
     }
 
     pub fn load_and_play(&mut self, uri: &str, position_ms: u32, start_playing: bool) -> Result<()> {
+        if self.player.is_invalid() {
+            log::warn!("Player invalid before load_and_play; rebuilding");
+            self.rebuild_player();
+        }
         let spotify_uri = SpotifyUri::from_uri(uri)
             .map_err(|e| anyhow!("Invalid Spotify track URI `{uri}`: {e}"))?;
+        log::info!(
+            "Loading track uri={uri} at position_ms={position_ms} (play={start_playing})"
+        );
         self.current_uri = Some(uri.to_string());
         self.player.load(spotify_uri, start_playing, position_ms);
         Ok(())
     }
 
     pub fn play(&self) {
+        log::debug!("Player command: play");
         self.player.play();
     }
 
     pub fn pause(&self) {
+        log::debug!("Player command: pause");
         self.player.pause();
     }
 
     pub fn seek(&self, position_ms: u32) {
+        log::debug!("Player command: seek({position_ms}ms)");
         self.player.seek(position_ms);
     }
 
@@ -477,10 +567,12 @@ fn spawn_player(
     child_guard: ChildProcessGuard,
     event_tx: mpsc::UnboundedSender<AudioEvent>,
 ) -> (Arc<Player>, JoinHandle<()>) {
-    let mut player_config = PlayerConfig::default();
-    player_config.bitrate = quality.to_librespot_bitrate();
-    player_config.gapless = true;
-    player_config.position_update_interval = Some(Duration::from_millis(500));
+    let player_config = PlayerConfig {
+        bitrate: quality.to_librespot_bitrate(),
+        gapless: true,
+        position_update_interval: Some(Duration::from_millis(500)),
+        ..Default::default()
+    };
 
     let _format = AudioFormat::S16;
     let volume_getter = mixer.get_soft_volume();
@@ -492,22 +584,48 @@ fn spawn_player(
     let handle = tokio::spawn(async move {
         while let Some(ev) = channel.recv().await {
             let mapped = match ev {
+                PlayerEvent::Loading {
+                    track_id,
+                    position_ms,
+                    ..
+                } => {
+                    let uri = track_id.to_uri().unwrap_or_default();
+                    log::debug!("PlayerEvent::Loading uri={uri} position_ms={position_ms}");
+                    Some(AudioEvent::Loading { uri, position_ms })
+                }
                 PlayerEvent::Playing { position_ms, .. } => {
+                    log::debug!("PlayerEvent::Playing position_ms={position_ms}");
                     Some(AudioEvent::Playing { position_ms })
                 }
                 PlayerEvent::Paused { position_ms, .. } => {
+                    log::debug!("PlayerEvent::Paused position_ms={position_ms}");
                     Some(AudioEvent::Paused { position_ms })
                 }
+                PlayerEvent::Seeked { position_ms, .. } => {
+                    log::debug!("PlayerEvent::Seeked position_ms={position_ms}");
+                    Some(AudioEvent::Seeked { position_ms })
+                }
                 PlayerEvent::PositionChanged { position_ms, .. }
-                | PlayerEvent::PositionCorrection { position_ms, .. }
-                | PlayerEvent::Seeked { position_ms, .. } => {
+                | PlayerEvent::PositionCorrection { position_ms, .. } => {
                     Some(AudioEvent::Position { position_ms })
                 }
-                PlayerEvent::EndOfTrack { .. } => Some(AudioEvent::EndOfTrack),
-                PlayerEvent::Unavailable { track_id, .. } => Some(AudioEvent::Unavailable {
-                    uri: track_id.to_uri().unwrap_or_default(),
-                }),
-                PlayerEvent::Stopped { .. } => Some(AudioEvent::Stopped),
+                PlayerEvent::EndOfTrack { .. } => {
+                    log::info!("PlayerEvent::EndOfTrack");
+                    Some(AudioEvent::EndOfTrack)
+                }
+                PlayerEvent::Unavailable { track_id, .. } => {
+                    let uri = track_id.to_uri().unwrap_or_default();
+                    log::warn!("PlayerEvent::Unavailable uri={uri}");
+                    Some(AudioEvent::Unavailable { uri })
+                }
+                PlayerEvent::Stopped { .. } => {
+                    log::debug!("PlayerEvent::Stopped");
+                    Some(AudioEvent::Stopped)
+                }
+                PlayerEvent::SessionDisconnected { .. } => {
+                    log::warn!("PlayerEvent::SessionDisconnected");
+                    Some(AudioEvent::SessionDisconnected)
+                }
                 _ => None,
             };
             if let Some(msg) = mapped
@@ -516,6 +634,7 @@ fn spawn_player(
                 break;
             }
         }
+        log::debug!("Player event forwarder task exited");
     });
 
     (player, handle)
@@ -544,6 +663,24 @@ mod tests {
             *slot = Some(child);
         }
         guard.kill_all();
+        assert!(guard.active_child.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn managed_subprocess_sink_recovers_after_unexpected_child_exit() {
+        let guard = ChildProcessGuard::default();
+        // `cat` with stdout redirected to /dev/null accepts PCM bytes cleanly.
+        let mut sink = ManagedSubprocessSink::new(vec!["cat".into()], guard.clone());
+        sink.start().expect("start sink");
+        sink.write_bytes(&[0u8; 256]).expect("initial write");
+
+        // Simulate the audio subprocess dying mid-stream (e.g. PipeWire/PulseAudio restart).
+        guard.kill_all();
+
+        // Next write must transparently respawn the subprocess and succeed without panicking.
+        sink.write_bytes(&[1u8; 256])
+            .expect("write should recover after subprocess exit");
+        sink.stop().expect("stop sink");
         assert!(guard.active_child.lock().unwrap().is_none());
     }
 }
